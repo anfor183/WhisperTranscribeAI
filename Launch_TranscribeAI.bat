@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-start pythonw app.py
+start "" pythonw app.py
 exit

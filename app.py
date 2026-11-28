@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import subprocess
 from pathlib import Path
 
 # Ensure Windows Taskbar displays custom icon
@@ -18,14 +19,25 @@ dll_dirs = [
     py_dir / "Lib" / "site-packages" / "ctranslate2",
     py_dir / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin",
     py_dir / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
+    py_dir.parent / "Lib" / "site-packages" / "ctranslate2",
+    py_dir.parent / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin",
+    py_dir.parent / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
 ]
+for sub in ("cublas", "cudnn", "cuda_nvrtc"):
+    try:
+        mod = __import__(f"nvidia.{sub}", fromlist=["bin"])
+        dll_dirs.append(Path(mod.__file__).parent / "bin")
+    except Exception:
+        pass
 for d in dll_dirs:
     if d.is_dir():
         try:
             os.add_dll_directory(str(d))
         except Exception:
             pass
-        os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+        d_str = str(d)
+        if d_str not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = d_str + os.pathsep + os.environ.get("PATH", "")
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon
@@ -39,7 +51,37 @@ from PyQt6.QtWidgets import (
 SUPPORTED_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".wav", ".mp3", ".m4a", ".aac", ".flac"}
 COPYRIGHT_TEXT = "© 2026 Fortune Anukposi. All rights reserved."
 
+
+def detect_gpu_info():
+    """Return (has_cuda: bool, gpu_name: str)."""
+    try:
+        import ctranslate2
+        has_cuda = ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        has_cuda = False
+
+    if not has_cuda:
+        return False, "No CUDA GPU detected"
+
+    gpu_name = "NVIDIA GPU"
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+            creationflags=creation_flags,
+        ).strip()
+        if out:
+            gpu_name = out.splitlines()[0].strip()
+    except Exception:
+        pass
+    return True, gpu_name
+
+
 def format_timestamp(seconds: float, srt: bool = False) -> str:
+    seconds = max(0.0, float(seconds))
     millis = int((seconds % 1) * 1000)
     seconds = int(seconds)
     hours = seconds // 3600
@@ -53,7 +95,7 @@ class TranscriptionWorker(QThread):
     file_started = pyqtSignal(str, float)
     segment_received = pyqtSignal(str, float, float)
     file_finished = pyqtSignal(str, str, str, str)
-    all_finished = pyqtSignal()
+    all_finished = pyqtSignal(bool)
     status_updated = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
 
@@ -66,18 +108,41 @@ class TranscriptionWorker(QThread):
         self.custom_output_dir = Path(custom_output_dir) if custom_output_dir else None
         self.is_cancelled = False
 
+    def _run_transcribe(self, model, file_path):
+        segments, info = model.transcribe(
+            str(file_path),
+            language=self.language,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=500),
+            beam_size=5
+        )
+        self.file_started.emit(file_path.name, info.duration)
+
+        all_segments = []
+        for seg in segments:
+            if self.is_cancelled:
+                break
+            all_segments.append(seg)
+            self.segment_received.emit(seg.text.strip(), seg.start, seg.end)
+        return all_segments, info
+
     def run(self):
         try:
             from faster_whisper import WhisperModel
 
-            self.status_updated.emit(f"Loading Whisper model '{self.model_name}' on {self.device.upper()}...")
-            
-            compute_type = "float16" if self.device == "cuda" else "int8"
+            active_device = self.device
+            self.status_updated.emit(f"Loading Whisper model '{self.model_name}' on {active_device.upper()}...")
+
+            compute_type = "float16" if active_device == "cuda" else "int8"
             try:
-                model = WhisperModel(self.model_name, device=self.device, compute_type=compute_type)
+                model = WhisperModel(self.model_name, device=active_device, compute_type=compute_type)
             except Exception as e:
-                self.status_updated.emit(f"GPU notice ({e}). Switching to CPU (int8)...")
-                model = WhisperModel(self.model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+                if active_device == "cuda":
+                    self.status_updated.emit(f"GPU notice ({e}). Switching to CPU (int8)...")
+                    active_device = "cpu"
+                    model = WhisperModel(self.model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+                else:
+                    raise
 
             total_files = len(self.files)
             for idx, file_path in enumerate(self.files, start=1):
@@ -85,25 +150,23 @@ class TranscriptionWorker(QThread):
                     break
 
                 self.status_updated.emit(f"[{idx}/{total_files}] Processing: {file_path.name}...")
-                
-                segments, info = model.transcribe(
-                    str(file_path),
-                    language=self.language,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500),
-                    beam_size=5
-                )
-
-                self.file_started.emit(file_path.name, info.duration)
-
-                all_segments = []
                 start_time = time.time()
 
-                for seg in segments:
-                    if self.is_cancelled:
-                        break
-                    all_segments.append(seg)
-                    self.segment_received.emit(seg.text.strip(), seg.start, seg.end)
+                try:
+                    all_segments, info = self._run_transcribe(model, file_path)
+                except Exception as e:
+                    err_lower = str(e).lower()
+                    is_gpu_err = active_device == "cuda" and any(
+                        tok in err_lower for tok in ("cublas", "cuda", "cudnn", "out of memory", "cudnn_ops", "nvrtc")
+                    )
+                    if is_gpu_err and not self.is_cancelled:
+                        self.status_updated.emit(f"GPU runtime notice ({e}). Falling back to CPU (int8)...")
+                        active_device = "cpu"
+                        model = WhisperModel(self.model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+                        start_time = time.time()
+                        all_segments, info = self._run_transcribe(model, file_path)
+                    else:
+                        raise
 
                 if self.is_cancelled:
                     break
@@ -145,10 +208,10 @@ class TranscriptionWorker(QThread):
 
             if not self.is_cancelled:
                 self.status_updated.emit("All tasks completed successfully!")
+                self.all_finished.emit(True)
             else:
                 self.status_updated.emit("Transcription cancelled.")
-
-            self.all_finished.emit()
+                self.all_finished.emit(False)
 
         except Exception as e:
             self.error_occurred.emit(str(e))
@@ -157,6 +220,9 @@ class TranscriptionWorker(QThread):
         self.is_cancelled = True
 
 class DragDropListWidget(QListWidget):
+    file_dropped = pyqtSignal(str)
+    folder_dropped = pyqtSignal(Path)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
@@ -179,9 +245,9 @@ class DragDropListWidget(QListWidget):
             for url in event.mimeData().urls():
                 p = Path(url.toLocalFile())
                 if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
-                    self.parent().add_file_to_list(str(p))
+                    self.file_dropped.emit(str(p))
                 elif p.is_dir():
-                    self.parent().add_folder_files(p)
+                    self.folder_dropped.emit(p)
             event.acceptProposedAction()
         else:
             super().dropEvent(event)
@@ -191,9 +257,11 @@ class TranscribeApp(QMainWindow):
         super().__init__()
         self.setWindowTitle("Whisper Transcribe AI — GPU Edition")
         self.resize(1120, 750)
+        self.setAcceptDrops(True)
         self.worker = None
         self.current_duration = 0.0
         self.output_directory = None
+        self.has_cuda, self.gpu_name = detect_gpu_info()
 
         # Set Application Icon
         icon_path = Path(__file__).parent / "icon.png"
@@ -202,6 +270,71 @@ class TranscribeApp(QMainWindow):
 
         self.init_ui()
         self.apply_dark_theme()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            added = 0
+            for url in event.mimeData().urls():
+                p = Path(url.toLocalFile())
+                if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
+                    self.add_file_to_list(str(p))
+                    added += 1
+                elif p.is_dir():
+                    self.add_folder_files(p)
+                    added += 1
+            if added == 0:
+                self.status_label.setText("No supported media files found in dropped item(s).")
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+    def update_hw_badge(self):
+        use_gpu = "GPU" in self.device_combo.currentText()
+        if use_gpu and self.has_cuda:
+            self.hw_badge.setText(f"🟢 {self.gpu_name} (CUDA FP16 Active)")
+            self.hw_badge.setStyleSheet("""
+                background-color: #1b4332;
+                color: #74c69d;
+                padding: 6px 12px;
+                border-radius: 12px;
+                font-weight: bold;
+                font-size: 12px;
+                border: 1px solid #2d6a4f;
+            """)
+        elif use_gpu and not self.has_cuda:
+            self.hw_badge.setText("🟡 No CUDA GPU Detected (Will Fallback to CPU)")
+            self.hw_badge.setStyleSheet("""
+                background-color: #3d3115;
+                color: #ffd166;
+                padding: 6px 12px;
+                border-radius: 12px;
+                font-weight: bold;
+                font-size: 12px;
+                border: 1px solid #66501f;
+            """)
+        else:
+            self.hw_badge.setText("🔵 CPU Mode (Multi-Thread INT8)")
+            self.hw_badge.setStyleSheet("""
+                background-color: #1a2d42;
+                color: #90e0ef;
+                padding: 6px 12px;
+                border-radius: 12px;
+                font-weight: bold;
+                font-size: 12px;
+                border: 1px solid #2b4c7e;
+            """)
 
     def init_ui(self):
         main_widget = QWidget()
@@ -260,6 +393,10 @@ class TranscribeApp(QMainWindow):
         settings_layout.addWidget(QLabel("Device:"))
         self.device_combo = QComboBox()
         self.device_combo.addItems(["GPU (CUDA)", "CPU (Multi-Thread)"])
+        if not self.has_cuda:
+            self.device_combo.setCurrentIndex(1)
+        self.device_combo.currentTextChanged.connect(lambda _: self.update_hw_badge())
+        self.update_hw_badge()
         settings_layout.addWidget(self.device_combo)
 
         settings_layout.addWidget(QLabel("Language:"))
@@ -297,6 +434,8 @@ class TranscribeApp(QMainWindow):
 
         # Drag & Drop File List
         self.file_list = DragDropListWidget(self)
+        self.file_list.file_dropped.connect(self.add_file_to_list)
+        self.file_list.folder_dropped.connect(self.add_folder_files)
         left_layout.addWidget(self.file_list)
 
         # File buttons
@@ -428,11 +567,14 @@ class TranscribeApp(QMainWindow):
         msg.exec()
 
     def add_file_to_list(self, file_path):
+        normalized = str(Path(file_path).resolve())
+        norm_key = os.path.normcase(normalized)
         for i in range(self.file_list.count()):
-            if self.file_list.item(i).data(Qt.ItemDataRole.UserRole) == file_path:
+            existing = self.file_list.item(i).data(Qt.ItemDataRole.UserRole)
+            if existing and os.path.normcase(existing) == norm_key:
                 return
-        item = QListWidgetItem(f"📄 {Path(file_path).name}")
-        item.setData(Qt.ItemDataRole.UserRole, file_path)
+        item = QListWidgetItem(f"📄 {Path(normalized).name}")
+        item.setData(Qt.ItemDataRole.UserRole, normalized)
         self.file_list.addItem(item)
 
     def add_folder_files(self, folder_path):
@@ -532,14 +674,22 @@ class TranscribeApp(QMainWindow):
         self.transcript_view.append(f"  • Standard Text: {txt_path}")
         self.transcript_view.append(f"  • Subtitles (.srt): {srt_path}\n")
 
-    def on_all_finished(self):
+    def on_all_finished(self, completed=True):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.progress_bar.setValue(100)
+        if completed:
+            self.progress_bar.setValue(100)
 
     def on_error(self, err_msg):
+        self.status_label.setText(f"Error: {err_msg}")
         QMessageBox.critical(self, "Transcription Error", f"An error occurred:\n{err_msg}")
-        self.on_all_finished()
+        self.on_all_finished(completed=False)
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(5000)
+        event.accept()
 
     def copy_transcript(self):
         text = self.transcript_view.toPlainText()
@@ -618,6 +768,8 @@ def main():
     app = QApplication(sys.argv)
     window = TranscribeApp()
     window.show()
+    window.raise_()
+    window.activateWindow()
     sys.exit(app.exec())
 
 if __name__ == "__main__":

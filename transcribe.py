@@ -22,6 +22,7 @@ for sub in ["cublas", "cudnn", "cuda_nvrtc"]:
 
 def format_timestamp(seconds: float, srt: bool = False) -> str:
     """Format seconds into HH:MM:SS or HH:MM:SS,mmm for SRT."""
+    seconds = max(0.0, float(seconds))
     millis = int((seconds % 1) * 1000)
     seconds = int(seconds)
     hours = seconds // 3600
@@ -62,7 +63,7 @@ def load_model_with_fallback(model_name: str, device: str, compute_type: str):
     print(f"Loading '{model_name}' on CPU (int8)...")
     return WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
 
-def transcribe_file(file_path: Path, model, language: str = None):
+def transcribe_file(file_path: Path, model, language: str = None, model_name: str = "turbo"):
     print(f"\n========================================================")
     print(f"Transcribing: {file_path.name}")
     print(f"File size: {file_path.stat().st_size / (1024 * 1024):.2f} MB")
@@ -95,7 +96,7 @@ def transcribe_file(file_path: Path, model, language: str = None):
             print(f"\n[Notice] GPU acceleration encountered an issue ({e}).")
             print("Seamlessly falling back to 16-thread CPU INT8 engine...\n")
             from faster_whisper import WhisperModel
-            fallback_model_name = getattr(model, "model_size_or_path", "turbo")
+            fallback_model_name = model_name
             cpu_model = WhisperModel(fallback_model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
             
             segments, info = cpu_model.transcribe(
@@ -194,7 +195,7 @@ def main():
     
     for f in files_to_process:
         try:
-            transcribe_file(f, model, language=args.language)
+            transcribe_file(f, model, language=args.language, model_name=model_name)
         except Exception as e:
             print(f"Error processing {f.name}: {e}")
 
